@@ -1,6 +1,6 @@
 # =========================  头文件  =========================
-"""Grayscale blob alignment for the OpenMV garbage-sorting arm."""
-import sensor, time, math, Kinematics
+"""Background color blob alignment for the OpenMV garbage-sorting arm."""
+import time, math, uos, Kinematics
 from pyb import Pin, Timer
 
 z_grab  = 150    # 默认抓取识别高度；扫描触发后会按姿态使用动态高度。
@@ -47,8 +47,10 @@ SCAN_TRACK_RADII = (166,)  # 姿态1
 SCAN_Z_GRAB_BY_POSE = (120,)  # 姿态1
 # 姿态2高度：165（暂不使用）
 
-# Grayscale threshold for bright objects on a dark background.
-GRAY_THRESHOLD = (160, 255)
+# Keep this sample area on the tabletop clear throughout the scan.
+BACKGROUND_ROI = (40, 4, 80, 10)
+BACKGROUND_L_TOLERANCE = 18
+BACKGROUND_AB_TOLERANCE = 14
 MIN_TARGET_PIXELS = 100
 MAX_TARGET_AREA = 9600
 
@@ -84,14 +86,18 @@ class GarbageSortingArm:
     # ==========================================================
     # 初始化
     # ==========================================================
-    def init(self, img_angerr=1):
+    def init_camera(self):
+        global sensor
+        import sensor
         sensor.reset()
-        sensor.set_pixformat(sensor.GRAYSCALE)
+        sensor.set_pixformat(sensor.RGB565)
         sensor.set_framesize(sensor.QQVGA)
         sensor.skip_frames(n=2000)
         sensor.set_auto_gain(False)
+        sensor.set_auto_whitebal(False)
         time.sleep_ms(1500)
 
+    def init(self, img_angerr=1):
         self.kin = Kinematics.Kin(img_angerr)
         self.reset_scan_task()
         self.led_dac.pulse_width_percent(20)
@@ -381,7 +387,20 @@ class GarbageSortingArm:
     # 视觉工具函数
     # ==========================================================
     def detect_target(self, img):
-        blobs = img.find_blobs([GRAY_THRESHOLD], pixels_threshold=MIN_TARGET_PIXELS)
+        stats = img.get_statistics(roi=BACKGROUND_ROI)
+        lightness = stats.l_median()
+        a = stats.a_median()
+        b = stats.b_median()
+        background = (
+            max(0, lightness - BACKGROUND_L_TOLERANCE),
+            min(100, lightness + BACKGROUND_L_TOLERANCE),
+            max(-128, a - BACKGROUND_AB_TOLERANCE),
+            min(127, a + BACKGROUND_AB_TOLERANCE),
+            max(-128, b - BACKGROUND_AB_TOLERANCE),
+            min(127, b + BACKGROUND_AB_TOLERANCE),
+        )
+        blobs = img.find_blobs([background], invert=True,
+                               pixels_threshold=MIN_TARGET_PIXELS)
         target = None
         for blob in blobs:
             x, y, w, h = blob.rect()
@@ -399,7 +418,7 @@ class GarbageSortingArm:
     def run(self, cx=0, cy=0, cz=6):
         img = sensor.snapshot()
 
-        # ---------- stage 0: grayscale detection, scanning and alignment ----------
+        # ---------- stage 0: foreground detection, scanning and alignment ----------
         if self.stage == 0:
             target = self.detect_target(img) if self.detect_enabled else None
             if target is not None:
@@ -451,7 +470,7 @@ class GarbageSortingArm:
 
                 self.stage = 1
                 self.move_status = 0
-                print("Aligned after 3 grayscale detections.")
+                print("Aligned after 3 foreground detections.")
             else:
                 self.sample_count = 0
                 if self.scan_resume_pending and not self.scan_active:
@@ -559,8 +578,43 @@ class GarbageSortingArm:
 
 
 # =========================  程序入口  =========================
-if __name__ == "__main__":
+def write_boot_status(status):
+    print(status)
+    try:
+        with open("boot_status.txt", "w") as file:
+            file.write(status + "\n")
+        uos.sync()
+    except OSError as exc:
+        print("Boot status log error:", exc)
+
+
+def main():
+    write_boot_status("STARTING_CAMERA")
     app = GarbageSortingArm()
-    app.init()
+    last_error = None
     while True:
-        app.run(0, 0, 0)
+        try:
+            app.init_camera()
+            break
+        except (RuntimeError, OSError) as exc:
+            error = "CAMERA_RETRY: " + str(exc)
+            if error != last_error:
+                write_boot_status(error)
+                last_error = error
+            time.sleep_ms(2000)
+
+    try:
+        app.init()
+        while not app.detect_enabled:
+            app.run(0, 0, 0)
+        write_boot_status("SCANNING S0_START={} RANGE={}..{}".format(
+            SCAN_S0_HOME, SCAN_S0_HOME, SCAN_S0_MAX))
+        while True:
+            app.run(0, 0, 0)
+    except Exception as exc:
+        write_boot_status("STOPPED: " + str(exc))
+        raise
+
+
+if __name__ == "__main__":
+    main()

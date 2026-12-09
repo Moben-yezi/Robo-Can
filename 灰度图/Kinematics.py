@@ -39,7 +39,17 @@ class Kin():
         self.x_ang = x_ang
 
     def send_str(self,cmd:str):
-        self.uart.write(cmd)
+        # Servo horn recalibration: S1 +161 us, S2 -30 us.
+        parts = cmd.split("#")
+        offsets = {"001P": 161, "002P": -30}
+        for index in range(1, len(parts)):
+            part = parts[index]
+            offset = offsets.get(part[:4])
+            if offset is not None:
+                end = part.index("T", 4)
+                pwm = int(part[4:end]) + offset
+                parts[index] = part[:4] + "{:04d}".format(pwm) + part[end:]
+        self.uart.write("#".join(parts))
 
     def analy(self,pose):
         """逆运动学求解（适配OpenMV MicroPython）
